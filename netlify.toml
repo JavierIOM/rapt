@@ -8,6 +8,7 @@
   to = "/index.html"
   status = 200
 
-
-[functions."daily-summary"]
-  schedule = "30 7,19 * * *"
+# No scheduled functions. Telegram summaries were switched off on 27 Nov 2026 and temperature
+# alerts in Aug 2026. To bring either back, restore its block:
+#   [functions."daily-summary"]   schedule = "30 7,19 * * *"
+#   [functions."temp-monitor"]    schedule = "*/15 * * * *"

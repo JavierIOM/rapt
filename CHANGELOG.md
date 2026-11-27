@@ -1,5 +1,10 @@
 # Changelog
 
+## [3.5.5] - 2026-11-27
+
+### Removed
+- The twice-daily Telegram summary (07:30 and 19:30 UTC). Its schedule is gone from `netlify.toml`, so nothing sends Telegram messages unprompted any more. The function is kept, and the bot still answers commands when messaged. The block to restore it is commented in `netlify.toml`
+
 ## [3.5.4] - 2026-10-11
 
 ### Added

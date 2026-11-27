@@ -40,9 +40,12 @@ exports.handler = async (event) => {
         return json(401, { error: 'Unauthorized' });
     }
 
+    // exports.handler is Netlify's Lambda compatibility mode, where Blobs is not wired up
+    // automatically: connectLambda(event) has to run before getStore().
     let store;
     try {
-        const { getStore } = require('@netlify/blobs');
+        const { connectLambda, getStore } = require('@netlify/blobs');
+        connectLambda(event);
         store = getStore(STORE_NAME);
     } catch (e) {
         return json(500, { error: 'Blobs unavailable' });

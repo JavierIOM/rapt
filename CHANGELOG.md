@@ -1,5 +1,10 @@
 # Changelog
 
+## [3.6.2] - 2026-11-27
+
+### Fixed
+- Netlify Blobs was unreachable from every function, so `cold-crash.js` always answered 500 "Blobs unavailable" (cold crash state could not be read or saved, and the desk display logged the 500) and the new `rapt-stream.js` could not store anything. These functions use `exports.handler`, which is Netlify's Lambda compatibility mode, and `@netlify/blobs` 8 only works there after `connectLambda(event)` is called. Both now call it
+
 ## [3.6.1] - 2026-11-27
 
 ### Changed

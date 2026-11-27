@@ -27,9 +27,13 @@ exports.handler = async (event) => {
         return { statusCode: 200, headers, body: '' };
     }
 
+    // exports.handler is Netlify's Lambda compatibility mode, where Blobs is not wired up
+    // automatically: connectLambda(event) has to run before getStore(). Without it every
+    // call threw and this returned "Blobs unavailable".
     let store;
     try {
-        const { getStore } = require('@netlify/blobs');
+        const { connectLambda, getStore } = require('@netlify/blobs');
+        connectLambda(event);
         store = getStore(STORE_NAME);
     } catch (e) {
         return { statusCode: 500, headers, body: JSON.stringify({ error: 'Blobs unavailable' }) };

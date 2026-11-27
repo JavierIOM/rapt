@@ -1,5 +1,10 @@
 # Changelog
 
+## [3.6.4] - 2026-11-27
+
+### Changed
+- The stream receiver is now `rapt-stream.mjs`, a Functions v2 handler, replacing `rapt-stream.js`. Same URL, same behaviour. Strong Blobs consistency (3.6.3) threw in the old Lambda compatibility mode, which lacks the uncached edge URL strong reads need, so every delivery failed; v2 functions get the full Blobs context
+
 ## [3.6.3] - 2026-11-27
 
 ### Fixed

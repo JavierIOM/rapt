@@ -67,11 +67,17 @@ exports.handler = async (event) => {
     let body;
     try { body = JSON.parse(raw); } catch { body = raw; }
 
+    // RAPT signs each delivery with a secret it shows once when the stream is saved. The
+    // scheme is undocumented, so keep the request headers (minus our own token and Netlify's
+    // edge noise) until it is known.
+    const keptHeaders = Object.fromEntries(Object.entries(headers).filter(([k]) =>
+        k !== 'x-raptzilla-token' && !/^(x-nf-|x-forwarded-|x-country|x-language|client-ip|via|connection)/.test(k)
+    ));
+
     const now = new Date();
     const delivery = {
         receivedAt: now.toISOString(),
-        contentType: headers['content-type'] || null,
-        userAgent: headers['user-agent'] || null,
+        headers: keptHeaders,
         body
     };
 

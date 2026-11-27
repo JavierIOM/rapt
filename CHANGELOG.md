@@ -1,5 +1,10 @@
 # Changelog
 
+## [3.6.1] - 2026-11-27
+
+### Changed
+- `rapt-stream.js` keeps each delivery's request headers (minus our own token and Netlify's edge headers), so RAPT's undocumented signature header can be worked out. The separate `contentType` and `userAgent` fields are folded into it
+
 ## [3.6.0] - 2026-11-27
 
 ### Added

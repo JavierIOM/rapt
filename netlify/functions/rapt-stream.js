@@ -46,7 +46,9 @@ exports.handler = async (event) => {
     try {
         const { connectLambda, getStore } = require('@netlify/blobs');
         connectLambda(event);
-        store = getStore(STORE_NAME);
+        // Strong consistency: each POST is a read-then-append, and the default (eventual)
+        // let a read lag a write by ~20s in testing, enough to drop a delivery.
+        store = getStore({ name: STORE_NAME, consistency: 'strong' });
     } catch (e) {
         return json(500, { error: 'Blobs unavailable' });
     }

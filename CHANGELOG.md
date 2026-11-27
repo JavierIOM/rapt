@@ -1,5 +1,10 @@
 # Changelog
 
+## [3.6.3] - 2026-11-27
+
+### Fixed
+- `rapt-stream.js` reads and writes Blobs with strong consistency. Each delivery is a read-then-append on the day's key, and with the default eventual consistency a read lagged a write by about 20 seconds in testing, long enough for two close deliveries to overwrite each other
+
 ## [3.6.2] - 2026-11-27
 
 ### Fixed

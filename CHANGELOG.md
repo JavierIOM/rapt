@@ -1,5 +1,10 @@
 # Changelog
 
+## [3.6.0] - 2026-11-27
+
+### Added
+- `rapt-stream.js`, a receiver for the RAPT Brew "Data Stream" (formerly webhooks). The Pill stopped reaching the legacy RAPT API on 25 Nov, and RAPT Brew has no public API yet, but it will POST readings to a Custom webhook URL every 15 minutes. Deliveries are stored raw in Netlify Blobs, one key per day, kept for 45 days, so nothing is lost while the payload format is worked out. Needs the header `X-Raptzilla-Token` matching the `RAPT_STREAM_SECRET` env var, and refuses everything if that is not set
+
 ## [3.5.5] - 2026-11-27
 
 ### Removed

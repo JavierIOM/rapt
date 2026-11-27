@@ -1,5 +1,20 @@
 # Changelog
 
+## [3.7.0] - 2026-11-27
+
+### Changed
+- The dashboard, the desk display and the Telegram bot now run on the RAPT Brew Data Stream instead of the legacy `api.rapt.io`, which stopped receiving the Pill's readings on 25 Nov and is deprecated on 31/12/26. `hydrometers.js` builds the same response shape from the deliveries `rapt-stream.mjs` stores, so no client changed. Gravity arrives as SG and is converted to RAPT units as before
+- Gravity velocity is computed from the readings (points per day against the reading nearest 24 hours earlier), since the stream does not carry it
+- The stream sends every 15 minutes where the old API was hourly, so readings older than 12 hours are thinned to one an hour. A full week is about 200 readings and 32KB, under what the desk display handled before
+- `bot-webhook.js` reads `hydrometers.js` instead of calling RAPT itself, so the bot and the dashboard always show the same numbers, and `/abv` has an OG again
+- Firmware version is no longer shown, the stream does not include it
+
+### Fixed
+- The dashboard showed 72% and 23% ABV in November. When the Pill was lifted out of the liquid it read 1.178 to 1.615, that reading counted as the brew-start jump, and it became the OG. Readings outside 0.980 to 1.150 can no longer start a session or be the OG, and OG is taken once two readings agree within 2 points
+
+### Removed
+- All legacy RAPT API calls from `hydrometers.js` and `bot-webhook.js`, with the rate-limit handling that only existed for it
+
 ## [3.6.4] - 2026-11-27
 
 ### Changed

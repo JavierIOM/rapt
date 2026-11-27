@@ -1,11 +1,10 @@
 const https = require('https');
-const { URL, URLSearchParams } = require('url');
+const { URL } = require('url');
 
 const CONFIG = {
-    email: process.env.RAPT_EMAIL,
-    apiSecret: process.env.RAPT_API_SECRET,
-    authUrl: 'https://id.rapt.io/connect/token',
-    apiUrl: 'https://api.rapt.io/api',
+    // The bot reads the same data the dashboard does. Since v3.7.0 that is the RAPT Brew Data
+    // Stream, served by hydrometers.js; the legacy api.rapt.io went stale on 25 Nov 2026.
+    hydrometersUrl: `${process.env.URL || 'https://rapt.rockyroo.fish'}/.netlify/functions/hydrometers`,
     telegramToken: process.env.TELEGRAM_BOT_TOKEN,
     telegramChatId: process.env.TELEGRAM_CHAT_ID,
     tempDangerMin: process.env.TEMP_DANGER_MIN ? parseFloat(process.env.TEMP_DANGER_MIN) : 18,
@@ -39,24 +38,6 @@ function makeRequest(url, options = {}) {
     });
 }
 
-async function authenticate() {
-    const params = new URLSearchParams({
-        client_id: 'rapt-user',
-        grant_type: 'password',
-        username: CONFIG.email,
-        password: CONFIG.apiSecret
-    });
-    const data = await makeRequest(CONFIG.authUrl, {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/x-www-form-urlencoded',
-            'Content-Length': Buffer.byteLength(params.toString())
-        },
-        body: params.toString()
-    });
-    return data.access_token;
-}
-
 async function sendTelegram(chatId, message) {
     const url = `https://api.telegram.org/bot${CONFIG.telegramToken}/sendMessage`;
     const body = JSON.stringify({ chat_id: chatId, text: message, parse_mode: 'HTML' });
@@ -67,42 +48,20 @@ async function sendTelegram(chatId, message) {
     });
 }
 
+// OG and the session come from hydrometers.js too, so the bot and the dashboard always agree
 async function getDeviceData() {
-    const token = await authenticate();
-    const devices = await makeRequest(`${CONFIG.apiUrl}/Hydrometers/GetHydrometers`, {
+    const { devices } = await makeRequest(CONFIG.hydrometersUrl, {
         method: 'GET',
-        headers: { 'Authorization': `Bearer ${token}`, 'Accept': 'application/json' }
+        headers: { 'Accept': 'application/json' }
     });
 
-    const results = [];
-
-    for (const device of devices) {
-        const endDate = new Date();
-        const startDate = new Date(endDate.getTime() - (2 * 60 * 60 * 1000));
-        const telemetry = await makeRequest(
-            `${CONFIG.apiUrl}/Hydrometers/GetTelemetry?hydrometerId=${device.id}&startDate=${startDate.toISOString()}&endDate=${endDate.toISOString()}`,
-            { method: 'GET', headers: { 'Authorization': `Bearer ${token}`, 'Accept': 'application/json' } }
-        );
-
-        const latest = telemetry && telemetry.length > 0
+    return (devices || []).map(device => {
+        const telemetry = device.telemetry || [];
+        const latest = telemetry.length > 0
             ? [...telemetry].sort((a, b) => new Date(b.createdOn) - new Date(a.createdOn))[0]
             : null;
-
-        let og = null;
-        let profileName = null;
-        let targetFG = null;
-
-        if (device.activeProfileSession) {
-            const aps = device.activeProfileSession;
-            profileName = aps.name || null;
-            if (aps.originalGravity) og = aps.originalGravity < 2.0 ? aps.originalGravity * 1000 : aps.originalGravity;
-            if (aps.finalGravity) targetFG = aps.finalGravity < 2.0 ? aps.finalGravity * 1000 : aps.finalGravity;
-        }
-
-        results.push({ device, latest, og, profileName, targetFG });
-    }
-
-    return results;
+        return { device, latest, og: device.og || null, profileName: device.profileName || null, targetFG: device.targetFG || null };
+    });
 }
 
 function tempStatus(temp) {

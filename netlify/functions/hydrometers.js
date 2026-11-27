@@ -1,12 +1,18 @@
-const https = require('https');
-const { URL, URLSearchParams } = require('url');
+// hydrometers.js — the data endpoint the dashboard and the desk display call.
+//
+// Since v3.7.0 the data comes from the RAPT Brew Data Stream, not api.rapt.io. The legacy
+// API stopped receiving the Pill's readings on 25 Nov 2026 and is deprecated on 31/12/26.
+// RAPT Brew POSTs each reading to rapt-stream.mjs, which stores it raw in Blobs store
+// 'rapt-stream', one array per UTC day under deliveries/YYYY-MM-DD. This reads those back
+// and builds the same response shape the old API produced, so neither client had to change.
+//
+// A delivery body looks like:
+//   { event: 'telemetry', deviceId, deviceType: 'PillHydrometer', name, timestamp,
+//     data: { temperature, gravity, battery, rssi } }
+// Gravity arrives as SG (1.042); everything below works in RAPT units (1042), as before.
 
-// Get credentials and configuration from environment variables
+// Get configuration from environment variables
 const CONFIG = {
-    email: process.env.RAPT_EMAIL,
-    apiSecret: process.env.RAPT_API_SECRET,
-    authUrl: 'https://id.rapt.io/connect/token',
-    apiUrl: 'https://api.rapt.io/api',
     manualOriginalGravity: process.env.RAPT_MANUAL_OG ? parseFloat(process.env.RAPT_MANUAL_OG) : null,
     // Temperature limits (defaults: danger < 18 or > 28, warning 18-20 or 26-28, good 20-26)
     tempDangerMin: process.env.TEMP_DANGER_MIN ? parseFloat(process.env.TEMP_DANGER_MIN) : 18,
@@ -17,297 +23,204 @@ const CONFIG = {
     debug: process.env.DEBUG === 'true'
 };
 
-// RAPT allows 5 calls a minute per endpoint per account (undocumented, found 11 Oct 2026).
-// A short in-memory cache stops refresh-hammering and the desk display from spending it,
-// and the last good response is served stale if RAPT refuses or falls over.
+const STREAM_STORE = 'rapt-stream';
+const STREAM_KEY_PREFIX = 'deliveries/';
+
+// A short in-memory cache spares Blobs the dashboard's and the desk display's polling, and
+// the last good response is served stale if a read fails.
 const CACHE_FRESH_MS = 60 * 1000;
 const CACHE_STALE_MAX_MS = 30 * 60 * 1000;
 
-// Telemetry is fetched over a wide window so the gravity jump that marks pitching stays
-// visible for a whole ferment. Only the last week of the session goes to the client,
-// which keeps the payload the size the desk display was built for.
+// Readings are searched over a wide window so the gravity jump that marks pitching stays
+// visible for a whole ferment. Only the last week goes to the client, and the stream sends
+// every 15 minutes where the old API was hourly, so anything older than FULL_RES_HOURS is
+// thinned to one reading an hour. That keeps the payload the size the desk display was
+// built for (about 200 readings at most, against 168 before).
 const SESSION_SEARCH_DAYS = 30;
 const TELEMETRY_RETURN_DAYS = 7;
+const FULL_RES_HOURS = 12;
 
-let accessToken = null;
-let tokenExpiry = null;
+// A Pill out of the liquid (being cleaned, on the charger, dropped in) reads nonsense,
+// 1.147 to 1.615 seen in 2026. Such readings must never start a session or become the OG:
+// before v3.7.0 they did, and the dashboard showed 23% and 72% ABV.
+const PLAUSIBLE_MIN = 980;
+const PLAUSIBLE_MAX = 1150;
+const GRAVITY_JUMP_THRESHOLD = 8;   // points, e.g. 1.010 -> 1.060 is a 50 point jump
+const OG_SETTLE_POINTS = 2;         // OG is taken once two readings agree this closely
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
 let cache = null; // { at, devices }
 
-// Helper function to make HTTPS requests
-function makeRequest(url, options = {}) {
-    return new Promise((resolve, reject) => {
-        const parsedUrl = new URL(url);
-        const requestOptions = {
-            hostname: parsedUrl.hostname,
-            path: parsedUrl.pathname + parsedUrl.search,
-            method: options.method || 'GET',
-            headers: options.headers || {}
-        };
+const isPlausible = g => g >= PLAUSIBLE_MIN && g <= PLAUSIBLE_MAX;
+const toPoints = sg => (sg < 2 ? sg * 1000 : sg);
 
-        const req = https.request(requestOptions, (res) => {
-            let data = '';
-            res.on('data', chunk => data += chunk);
-            res.on('end', () => {
-                if (res.statusCode >= 200 && res.statusCode < 300) {
-                    try {
-                        resolve(JSON.parse(data));
-                    } catch (e) {
-                        resolve(data);
-                    }
-                } else {
-                    const err = new Error(`HTTP ${res.statusCode}: ${data}`);
-                    err.statusCode = res.statusCode;
-                    err.retryAfter = parseInt(res.headers['retry-after'], 10) || null;
-                    reject(err);
-                }
-            });
-        });
+async function loadDeliveries(event) {
+    // exports.handler is Netlify's Lambda compatibility mode, where Blobs is not wired up
+    // automatically: connectLambda(event) has to run before getStore().
+    const { connectLambda, getStore } = require('@netlify/blobs');
+    connectLambda(event);
+    const store = getStore(STREAM_STORE);
 
-        req.on('error', reject);
+    const keys = [];
+    for (let i = SESSION_SEARCH_DAYS; i >= 0; i--) {
+        keys.push(`${STREAM_KEY_PREFIX}${new Date(Date.now() - i * DAY_MS).toISOString().slice(0, 10)}`);
+    }
+    const days = await Promise.all(keys.map(k => store.get(k, { type: 'json' })));
+    return days.filter(Array.isArray).flat();
+}
 
-        if (options.body) {
-            req.write(options.body);
+// Turn raw deliveries into readings grouped by device, oldest first. Test sends from the
+// RAPT Brew page repeat the latest real reading, so readings are de-duplicated by timestamp.
+function groupReadings(deliveries) {
+    const devices = new Map();
+    const seen = new Set();
+
+    for (const { body } of deliveries) {
+        if (!body || body.event !== 'telemetry' || !body.data || !body.timestamp || !body.deviceId) continue;
+        const dedupeKey = `${body.deviceId}|${body.timestamp}`;
+        if (seen.has(dedupeKey)) continue;
+        seen.add(dedupeKey);
+
+        if (!devices.has(body.deviceId)) {
+            devices.set(body.deviceId, { id: body.deviceId, name: body.name, deviceType: body.deviceType, readings: [] });
         }
+        const device = devices.get(body.deviceId);
+        if (body.name) device.name = body.name;
 
-        req.end();
+        const { temperature, gravity, battery, rssi } = body.data;
+        device.readings.push({
+            createdOn: body.timestamp,
+            temperature: temperature ?? null,
+            gravity: gravity != null ? toPoints(gravity) : null,
+            battery: battery ?? null,
+            rssi: rssi ?? null
+        });
+    }
+
+    for (const device of devices.values()) {
+        device.readings.sort((a, b) => new Date(a.createdOn) - new Date(b.createdOn));
+    }
+    return [...devices.values()];
+}
+
+// The stream carries no gravity velocity, which the old API supplied. Compute it as points
+// per day against the reading nearest to 24 hours earlier, needing at least 6 hours of gap.
+// Negative means dropping, matching what the dashboard and its ETA maths expect.
+function addVelocity(readings) {
+    const times = readings.map(r => new Date(r.createdOn).getTime());
+    for (let i = 0; i < readings.length; i++) {
+        const r = readings[i];
+        r.gravityVelocity = null;
+        if (!isPlausible(r.gravity)) continue;
+
+        const target = times[i] - DAY_MS;
+        let lo = 0, hi = i - 1, k = -1;
+        while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            if (times[mid] <= target) { k = mid; lo = mid + 1; } else { hi = mid - 1; }
+        }
+        if (k < 0) k = 0;
+        const dt = (times[i] - times[k]) / DAY_MS;
+        if (k < i && dt >= 0.25 && isPlausible(readings[k].gravity)) {
+            r.gravityVelocity = parseFloat(((r.gravity - readings[k].gravity) / dt).toFixed(3));
+        }
+    }
+}
+
+// The brew starts at the last jump of GRAVITY_JUMP_THRESHOLD or more between consecutive
+// plausible readings. Returns its index in readings, or -1 if there is none in the window.
+function findSessionStart(readings) {
+    let start = -1;
+    let prev = null;
+    readings.forEach((r, i) => {
+        if (!isPlausible(r.gravity)) return;
+        if (prev !== null && r.gravity - prev >= GRAVITY_JUMP_THRESHOLD) start = i;
+        prev = r.gravity;
     });
+    return start;
 }
 
-// Authenticate with RAPT.io
-async function authenticate() {
-    console.log('🔐 Authenticating with RAPT.io...');
+// OG is the first plausible reading from `from` onwards that the next plausible reading
+// agrees with, so a reading taken while the Pill is still settling is skipped.
+function findOG(readings, from) {
+    const plausible = readings.slice(from).filter(r => isPlausible(r.gravity));
+    if (plausible.length === 0) return null;
+    for (let i = 0; i < plausible.length - 1; i++) {
+        if (Math.abs(plausible[i + 1].gravity - plausible[i].gravity) <= OG_SETTLE_POINTS) return plausible[i].gravity;
+    }
+    return plausible[0].gravity;
+}
 
-    const params = new URLSearchParams({
-        client_id: 'rapt-user',
-        grant_type: 'password',
-        username: CONFIG.email,
-        password: CONFIG.apiSecret
-    });
+function buildDevice({ id, name, deviceType, readings }) {
+    addVelocity(readings);
+    const latest = readings[readings.length - 1];
 
-    try {
-        const data = await makeRequest(CONFIG.authUrl, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/x-www-form-urlencoded',
-                'Content-Length': Buffer.byteLength(params.toString())
-            },
-            body: params.toString()
+    const device = {
+        id,
+        name: name || 'Pill',
+        deviceType,
+        firmwareVersion: null,             // not in the stream
+        active: true,
+        lastActivityTime: latest.createdOn,
+        temperature: latest.temperature,
+        gravity: latest.gravity,
+        gravityVelocity: latest.gravityVelocity,
+        battery: latest.battery,
+        rssi: latest.rssi,
+        og: null
+    };
+
+    const startIdx = findSessionStart(readings);
+    let session = readings;
+    if (startIdx >= 0) {
+        session = readings.slice(startIdx);
+        device.sessionStartDate = readings[startIdx].createdOn;
+        console.log(`   ${device.name}: session start ${device.sessionStartDate}`);
+    }
+
+    const og = CONFIG.manualOriginalGravity || findOG(readings, Math.max(0, startIdx));
+    device.og = og;
+    if (og) console.log(`   ${device.name}: OG ${og} (${(og / 1000).toFixed(3)})`);
+
+    // OG is settled, so the client only needs the last week of the session, thinned to one
+    // reading an hour beyond the most recent FULL_RES_HOURS
+    const returnFrom = Date.now() - TELEMETRY_RETURN_DAYS * DAY_MS;
+    const fullResFrom = Date.now() - FULL_RES_HOURS * 60 * 60 * 1000;
+    const hoursSeen = new Set();
+    device.telemetry = session
+        .filter(t => {
+            const ms = new Date(t.createdOn).getTime();
+            if (ms < returnFrom) return false;
+            if (ms >= fullResFrom) return true;
+            const hour = Math.floor(ms / 3600000);
+            if (hoursSeen.has(hour)) return false;
+            hoursSeen.add(hour);
+            return true;
+        })
+        .map(t => {
+            if (!og || t.gravity == null) return { ...t, abv: null, attenuation: null };
+            const ogSG = og / 1000;
+            const fgSG = t.gravity / 1000;
+            // ABV by the standard formula; attenuation is how much of the sugar is gone
+            const abv = (ogSG - fgSG) * 131.25;
+            const attenuation = ((ogSG - fgSG) / (ogSG - 1.0)) * 100;
+            return {
+                ...t,
+                abv: parseFloat(Math.max(0, abv).toFixed(2)),
+                attenuation: parseFloat(Math.max(0, Math.min(100, attenuation)).toFixed(1))
+            };
         });
 
-        accessToken = data.access_token;
-        tokenExpiry = Date.now() + (data.expires_in * 1000);
-        console.log('✅ Authentication successful!');
-        return true;
-    } catch (error) {
-        console.error('❌ Authentication failed:', error.message);
-        return false;
-    }
+    return device;
 }
 
-// Check if token is valid
-function isTokenValid() {
-    return accessToken && tokenExpiry && Date.now() < tokenExpiry;
-}
-
-// Fetch telemetry data for a specific hydrometer
-async function fetchTelemetry(hydrometerId) {
-    if (!isTokenValid()) {
-        await authenticate();
-    }
-
-    console.log(`📈 Fetching telemetry for hydrometer ${hydrometerId}...`);
-
-    // RAPT now rejects a telemetry request without a start and end date, so there is no
-    // fallback to try. A rate limit is rethrown so the handler can serve the cache.
-    const endDate = new Date();
-    const startDate = new Date(endDate.getTime() - (SESSION_SEARCH_DAYS * 24 * 60 * 60 * 1000));
-
-    try {
-        const url = `${CONFIG.apiUrl}/Hydrometers/GetTelemetry?hydrometerId=${hydrometerId}&startDate=${startDate.toISOString()}&endDate=${endDate.toISOString()}`;
-
-        const data = await makeRequest(url, {
-            method: 'GET',
-            headers: {
-                'Authorization': `Bearer ${accessToken}`,
-                'Accept': 'application/json'
-            }
-        });
-
-        console.log(`✅ Fetched ${data.length || 0} telemetry points`);
-
-        // Log first telemetry point to see all available fields (debug mode only)
-        if (CONFIG.debug && data && data.length > 0) {
-            console.log('📊 Sample telemetry data (first point):');
-            console.log(JSON.stringify(data[0], null, 2));
-        }
-
-        return data;
-    } catch (error) {
-        if (error.statusCode === 429) throw error;
-        console.error(`❌ Telemetry request failed:`, error.message);
-        return [];
-    }
-}
-
-// Detect the start of the current brew session from telemetry.
-// A new brew is indicated by a significant gravity increase (pill removed, cleaned, repitched).
-// Returns the date of the last such jump, or null if there is none in the window.
-function findCurrentSessionStart(telemetry) {
-    const sorted = [...telemetry].sort((a, b) => new Date(a.createdOn) - new Date(b.createdOn));
-    const GRAVITY_JUMP_THRESHOLD = 8; // points (e.g. 1.010 -> 1.060 = 50pt jump)
-    let sessionStart = null;
-
-    for (let i = 1; i < sorted.length; i++) {
-        const prev = sorted[i - 1].gravity;
-        const curr = sorted[i].gravity;
-        if (curr - prev >= GRAVITY_JUMP_THRESHOLD) {
-            sessionStart = sorted[i].createdOn;
-        }
-    }
-
-    return sessionStart ? new Date(sessionStart) : null;
-}
-
-// Fetch hydrometers data
-async function fetchHydrometers() {
-    if (!isTokenValid()) {
-        await authenticate();
-    }
-
-    console.log('📊 Fetching hydrometers data...');
-
-    try {
-        const data = await makeRequest(`${CONFIG.apiUrl}/Hydrometers/GetHydrometers`, {
-            method: 'GET',
-            headers: {
-                'Authorization': `Bearer ${accessToken}`,
-                'Accept': 'application/json'
-            }
-        });
-
-        console.log(`✅ Found ${data.length} device(s)`);
-
-        // Log first device structure to see all available fields (debug mode only)
-        if (CONFIG.debug && data && data.length > 0) {
-            console.log('📊 Sample device data (first device):');
-            console.log(JSON.stringify(data[0], null, 2));
-        }
-
-        for (let device of data) {
-            console.log(`   Device: ${device.name || device.id}`);
-
-            let telemetry = await fetchTelemetry(device.id);
-            if (telemetry && telemetry.length > 0) {
-                device.telemetry = telemetry;
-                console.log(`   Enhanced telemetry points: ${telemetry.length}`);
-
-                let og = null;
-
-                let sessionStartDate = null;
-
-                if (device.activeProfileSession && device.activeProfileSession.id) {
-                    const aps = device.activeProfileSession;
-
-                    // Name is directly on the activeProfileSession object
-                    if (aps.name) {
-                        device.profileName = aps.name;
-                        console.log(`   Profile name: ${device.profileName}`);
-                    }
-
-                    // OG: stored in SG format (e.g. 1.047), normalise to RAPT units (e.g. 1047.0)
-                    if (aps.originalGravity) {
-                        og = aps.originalGravity < 2.0 ? aps.originalGravity * 1000 : aps.originalGravity;
-                        console.log(`   Found OG in profile session: ${og} (${(og/1000).toFixed(3)})`);
-                    }
-
-                    // Target FG: same SG-to-RAPT normalisation
-                    if (aps.finalGravity) {
-                        device.targetFG = aps.finalGravity < 2.0 ? aps.finalGravity * 1000 : aps.finalGravity;
-                        console.log(`   Target FG from profile: ${device.targetFG} (${(device.targetFG/1000).toFixed(3)})`);
-                    }
-
-                    // Start date is directly available
-                    const rawDate = aps.startDate || aps.createdOn || aps.startedAt || aps.startedOn || null;
-                    if (rawDate) {
-                        const parsed = new Date(rawDate);
-                        if (!isNaN(parsed.getTime())) {
-                            sessionStartDate = parsed;
-                            device.sessionStartDate = parsed.toISOString();
-                            console.log(`   Session start date from profile: ${sessionStartDate.toISOString()}`);
-                        } else {
-                            console.warn(`   Invalid session start date value: ${rawDate}`);
-                        }
-                    }
-                }
-
-                // Filter telemetry to current brew session only.
-                // Priority: profile session start date -> gravity-jump detection.
-                // RAPT stopped sending activeProfileSession in Oct 2026, so in practice the
-                // jump is all there is, and it doubles as the session start for "Day N".
-                if (!sessionStartDate) {
-                    sessionStartDate = findCurrentSessionStart(telemetry);
-                    if (sessionStartDate) {
-                        device.sessionStartDate = sessionStartDate.toISOString();
-                        console.log(`   Session start detected from gravity jump: ${device.sessionStartDate}`);
-                    }
-                }
-                if (sessionStartDate) {
-                    const sessionTelemetry = telemetry.filter(t => new Date(t.createdOn) >= sessionStartDate);
-                    console.log(`   Telemetry after session filter: ${sessionTelemetry.length} of ${telemetry.length} readings`);
-                    telemetry = sessionTelemetry.length > 0 ? sessionTelemetry : telemetry;
-                }
-
-                if (!og && CONFIG.manualOriginalGravity) {
-                    og = CONFIG.manualOriginalGravity;
-                    console.log(`   Using manual OG from config: ${og} (${(og/1000).toFixed(3)})`);
-                }
-
-                if (!og) {
-                    const sortedByDate = [...telemetry].sort((a, b) =>
-                        new Date(a.createdOn) - new Date(b.createdOn)
-                    );
-                    og = sortedByDate[0].gravity;
-                    console.log(`   Using first telemetry reading as OG: ${og} (${(og/1000).toFixed(3)})`);
-                }
-
-                // Expose OG on device for frontend calculations
-                device.og = og;
-
-                // OG is settled, so the client only needs the last week of the session
-                const returnFrom = Date.now() - (TELEMETRY_RETURN_DAYS * 24 * 60 * 60 * 1000);
-                telemetry = telemetry.filter(t => new Date(t.createdOn).getTime() >= returnFrom);
-
-                device.telemetry = telemetry.map((t, idx) => {
-                    // Convert gravity values - RAPT appears to use format like 1063.4 for SG 1.0634
-                    const ogSG = og / 1000;
-                    const fgSG = t.gravity / 1000;
-
-                    // Calculate ABV using standard formula
-                    const abv = (ogSG - fgSG) * 131.25;
-
-                    // Calculate attenuation: ((OG - FG) / (OG - 1.000)) × 100
-                    // This shows how much of the available sugars have been consumed
-                    const attenuation = ((ogSG - fgSG) / (ogSG - 1.0)) * 100;
-
-                    // Log first reading for verification
-                    if (idx === 0) {
-                        console.log(`   Sample calculation: OG=${ogSG.toFixed(4)}, FG=${fgSG.toFixed(4)}, ABV=${abv.toFixed(2)}%, Attenuation=${attenuation.toFixed(1)}%`);
-                    }
-
-                    return {
-                        ...t,
-                        abv: parseFloat(Math.max(0, abv).toFixed(2)),
-                        attenuation: parseFloat(Math.max(0, Math.min(100, attenuation)).toFixed(1))
-                    };
-                });
-            }
-        }
-
-        return data;
-    } catch (error) {
-        console.error('❌ Failed to fetch hydrometers:', error.message);
-        throw error;
-    }
+async function fetchHydrometers(event) {
+    const deliveries = await loadDeliveries(event);
+    const devices = groupReadings(deliveries).filter(d => d.readings.length > 0).map(buildDevice);
+    console.log(`📊 ${deliveries.length} deliveries, ${devices.length} device(s)`);
+    if (CONFIG.debug && devices[0]) console.log(JSON.stringify({ ...devices[0], telemetry: devices[0].telemetry.slice(-2) }, null, 2));
+    return devices;
 }
 
 // Netlify Function handler
@@ -334,20 +247,12 @@ exports.handler = async (event, context) => {
 
     // Handle preflight
     if (event.httpMethod === 'OPTIONS') {
-        return {
-            statusCode: 200,
-            headers,
-            body: ''
-        };
+        return { statusCode: 200, headers, body: '' };
     }
 
     // Only allow GET requests
     if (event.httpMethod !== 'GET') {
-        return {
-            statusCode: 405,
-            headers,
-            body: JSON.stringify({ error: 'Method not allowed' })
-        };
+        return { statusCode: 405, headers, body: JSON.stringify({ error: 'Method not allowed' }) };
     }
 
     const respond = (devices, fetchedAt, stale) => ({
@@ -361,6 +266,7 @@ exports.handler = async (event, context) => {
                 tempWarningMax: CONFIG.tempWarningMax,
                 tempDangerMax: CONFIG.tempDangerMax
             },
+            source: 'rapt-brew-stream',
             fetchedAt: new Date(fetchedAt).toISOString(),
             stale
         })
@@ -372,29 +278,15 @@ exports.handler = async (event, context) => {
     }
 
     try {
-        const data = await fetchHydrometers();
+        const data = await fetchHydrometers(event);
         cache = { at: Date.now(), devices: data };
         return respond(data, cache.at, false);
     } catch (error) {
+        console.error('❌ Failed to read the stream:', error.message);
         if (cache && Date.now() - cache.at < CACHE_STALE_MAX_MS) {
-            console.warn(`⚠️  Upstream failed (${error.message}), serving stale data`);
+            console.warn('⚠️  Serving stale data');
             return respond(cache.devices, cache.at, true);
         }
-        if (error.statusCode === 429) {
-            const retryAfter = error.retryAfter || 60;
-            return {
-                statusCode: 429,
-                headers: { ...headers, 'Retry-After': String(retryAfter) },
-                body: JSON.stringify({
-                    error: `RAPT is rate limiting requests, try again in ${retryAfter} seconds`,
-                    retryAfter
-                })
-            };
-        }
-        return {
-            statusCode: 500,
-            headers,
-            body: JSON.stringify({ error: error.message })
-        };
+        return { statusCode: 500, headers, body: JSON.stringify({ error: error.message }) };
     }
 };

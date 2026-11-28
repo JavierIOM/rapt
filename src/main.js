@@ -521,8 +521,12 @@ function displayDevices(hydrometers) {
 
         const displayName = escapeHtml(device.name || 'Unnamed Device');
         const displayId = escapeHtml(device.id);
-        const displayFirmware = escapeHtml(device.firmwareVersion || 'Unknown');
         const displayProfile = device.profileName ? escapeHtml(device.profileName) : null;
+        // The RAPT Brew stream carries no firmware version, so the line only shows what is known
+        const displayMeta = [
+            device.firmwareVersion ? `Firmware ${escapeHtml(device.firmwareVersion)}` : null,
+            displayProfile
+        ].filter(Boolean).join(' <span class="device-meta-sep">/</span> ');
 
         // Brew session stats
         const ogSG   = device.og     ? device.og / 1000     : null;
@@ -596,10 +600,7 @@ function displayDevices(hydrometers) {
             <div class="device-card-header flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 mb-5 pb-4">
                 <div>
                     <h2 class="device-name text-lg">${displayName}</h2>
-                    <div class="device-meta text-xs mt-0.5">
-                        Firmware ${displayFirmware}
-                        ${displayProfile ? `<span class="device-meta-sep">/</span> ${displayProfile}` : ''}
-                    </div>
+                    ${displayMeta ? `<div class="device-meta text-xs mt-0.5">${displayMeta}</div>` : ''}
                 </div>
                 <div class="text-xs text-left sm:text-right">
                     ${latestData ? `<div class="device-stats">${latestData.battery?.toFixed(0) ?? 'N/A'}% battery <span class="device-meta-sep">/</span> ${latestData.rssi ?? 'N/A'} dBm <span class="device-meta-sep">/</span> ${formatTime(device.lastActivityTime)}</div>` : ''}

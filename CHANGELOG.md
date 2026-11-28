@@ -1,5 +1,10 @@
 # Changelog
 
+## [3.7.1] - 2026-11-28
+
+### Fixed
+- The device card read "Firmware Unknown" permanently, since the RAPT Brew stream carries no firmware version. The line under the device name now shows only what is known, and disappears when there is nothing
+
 ## [3.7.0] - 2026-11-27
 
 ### Changed
